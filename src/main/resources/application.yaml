@@ -1,6 +1,14 @@
+# Only references environment variables (see .env.example). Required values have no default;
+# RequiredSettingsValidator refuses to start while any of them is missing or still "change-me".
 spring:
   application:
-    name: alacirtyagentharness
+    name: aah
+  datasource:
+    url: jdbc:postgresql://${PG_HOST:localhost}:${PG_PORT:5432}/${PG_DATABASE}
+    username: ${PG_USER}
+    password: ${PG_PASS}
+  jpa:
+    open-in-view: false
   security:
     oauth2:
       client:
@@ -13,11 +21,16 @@ spring:
             scope: openid, profile, email
         provider:
           oidc:
-            authorization-uri: ${OIDC_AUTH_URL}
-            token-uri: ${OIDC_TOKEN_URL}
-            user-info-uri: ${OIDC_USER_INFO_URL}
-            user-name-attribute: ${NAME_CLAIM:name}
-            jwk-set-uri: ${OIDC_JWKS_URL}
+            # Endpoints are discovered from the issuer, and the ID token's "iss" claim is checked against it.
+            issuer-uri: ${OIDC_ISSUER_URI}
+            # The principal is the stable subject (the Authentik user UUID), never a display name.
+            user-name-attribute: sub
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health
 
 app:
   trust-proxy-headers: ${TRUST_PROXY_HEADERS:false}
