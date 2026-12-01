@@ -1,0 +1,9 @@
+# Local development only: publishes PostgreSQL and Redis on 127.0.0.1 so the app can run on the host.
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.dev.yml --env-file .env up -d postgres redis
+services:
+  postgres:
+    ports:
+      - "127.0.0.1:5432:5432"
+  redis:
+    ports:
+      - "127.0.0.1:6379:6379"

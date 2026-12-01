@@ -33,3 +33,5 @@ build/
 .vscode/
 ### Secrets ###
 .env
+.env.*
+!.env.example

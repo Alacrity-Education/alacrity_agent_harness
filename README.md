@@ -13,14 +13,14 @@ This README is a short summary. The full design is in [CONTEXT.md](CONTEXT.md) a
 1. **A message arrives.** WhatsApp (official Cloud API) calls `/webhook`. The app checks Meta's signature.
 2. **Who is it?** An Authentik administrator has put the person's phone number on their account. The app syncs all users with a phone number every few minutes and looks the sender up in memory. **Unknown numbers get nothing at all**: no reply, no read receipt, no work.
 3. **Which tools?** Each person connects their MCP accounts once on the web **connect page** (`/connect`, behind the Authentik login). The app connects to each MCP server as an OAuth client, like claude.ai does, and keeps the tokens encrypted.
-4. **The agent runs.** The Spring app calls a small, stateless **runner** (TypeScript, Claude Agent SDK) over local HTTP. The runner reaches the MCP servers only through a **forwarder** inside the Spring app, which swaps a one-run handle for the user's real token and lets through only an allowlist of read-only tools.
+4. **The agent runs.** The Spring app calls a small, stateless **runner** (TypeScript, built on the official Claude API SDK `@anthropic-ai/sdk`) over local HTTP. The runner reaches the MCP servers only through a **forwarder** inside the Spring app, which swaps a one-run handle for the user's real token and lets through only an allowlist of read-only tools.
 5. **The answer goes back** on WhatsApp. The app keeps a few hours of conversation history (text only) so follow-up questions work.
 
 ## Key rules
 
 - **WhatsApp is never used to authenticate.** No login links, codes or tokens in chat.
 - **Each MCP server decides what the user may do; AAH decides what the agent may do** (read-only tools, listed by name).
-- **The runner never holds a user token,** has no database and no WhatsApp credentials, and runs locked down: no shell, no file or web tools, no saved sessions, checked on every run.
+- **The runner never holds a user token,** has no database and no WhatsApp credentials, and has no tools of its own: the model only sees the MCP tools that came through the forwarder, checked on every run.
 - **Limits:** one run per user at a time, a global cap on parallel runs, per-user and daily budgets, a timeout per run.
 - **No secrets in logs or chat.** The app refuses to start while any setting is missing or still `change-me`.
 
@@ -29,7 +29,7 @@ This README is a short summary. The full design is in [CONTEXT.md](CONTEXT.md) a
 | Component | Role |
 |---|---|
 | AAH app (this repo, Spring Boot) | Webhook, directory sync, connect page, MCP tokens, forwarder, history, limits, delivery, audit |
-| Runner (`runner/`, TypeScript) | Runs one Claude agent run per call; stateless, internal only |
+| Runner (`runner/`, TypeScript, `@anthropic-ai/sdk`) | Runs one Claude agent run per call; stateless, internal only. Dev container: `.devcontainer/runner/` |
 | Authentik | Users, phone numbers, logins |
 | PostgreSQL | MCP connections (encrypted), OAuth clients, history, audit |
 | Redis | Webhook dedupe and OAuth state |

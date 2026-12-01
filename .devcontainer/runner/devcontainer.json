@@ -1,0 +1,25 @@
+{
+  // Dev container for the runner (TypeScript). In VS Code: "Dev Containers: Reopen in Container" → "aah-runner".
+  // From a terminal: npx @devcontainers/cli up --workspace-folder . --config .devcontainer/runner/devcontainer.json
+  "name": "aah-runner",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:24",
+  "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/aah,type=bind",
+  "workspaceFolder": "/workspaces/aah/runner",
+  "remoteUser": "node",
+  "updateRemoteUserUID": true,
+  // Runner settings (RUNNER_MODEL, RUNNER_EFFORT, RUNNER_SHARED_SECRET, ANTHROPIC_API_KEY, ...) come from
+  // the repository's .env file, which is never committed.
+  // Development: the runner reaches the app on the host as host.docker.internal, and its port is
+  // published on 127.0.0.1 only, so the app on the host can call it.
+  "runArgs": [
+    "--env-file", "${localWorkspaceFolder}/.env",
+    "--add-host=host.docker.internal:host-gateway",
+    "-p", "127.0.0.1:8787:8787"
+  ],
+  "postCreateCommand": "npm install",
+  "customizations": {
+    "vscode": {
+      "extensions": ["dbaeumer.vscode-eslint"]
+    }
+  }
+}
