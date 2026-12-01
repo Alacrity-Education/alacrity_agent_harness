@@ -5,43 +5,12 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
-import org.springframework.test.context.DynamicPropertyRegistry;
-import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
-import org.testcontainers.postgresql.PostgreSQLContainer;
 
 /** The application starts with a complete configuration: real PostgreSQL, a fake OIDC issuer. */
-@SpringBootTest
-@AutoConfigureMockMvc
-@Testcontainers
-class AahApplicationTests {
-
-    @Container
-    static final PostgreSQLContainer postgres = new PostgreSQLContainer("postgres:17-alpine");
-
-    static final FakeOidcIssuer issuer = FakeOidcIssuer.start();
-
-    @DynamicPropertySource
-    static void settings(DynamicPropertyRegistry registry) {
-        registry.add("spring.datasource.url", postgres::getJdbcUrl);
-        registry.add("spring.datasource.username", postgres::getUsername);
-        registry.add("spring.datasource.password", postgres::getPassword);
-        registry.add("spring.security.oauth2.client.provider.oidc.issuer-uri", issuer::issuerUri);
-        registry.add("spring.security.oauth2.client.registration.oidc.client-id", () -> "aah-test");
-        registry.add("spring.security.oauth2.client.registration.oidc.client-secret", () -> "test-secret");
-    }
-
-    @AfterAll
-    static void stopIssuer() {
-        issuer.close();
-    }
+class AahApplicationTests extends IntegrationTest {
 
     @Autowired
     MockMvc mvc;

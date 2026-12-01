@@ -18,6 +18,15 @@ services:
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+      MCP_KINA_URL: ${MCP_KINA_URL:-}
+      MCP_KINA_ALLOWED_TOOLS: ${MCP_KINA_ALLOWED_TOOLS:-search_parts,search_parts_batch,get_part,list_distributors}
+      MCP_KINA_DEV_TOKEN: ${MCP_KINA_DEV_TOKEN:-}
+      MCP_INVENTREE_URL: ${MCP_INVENTREE_URL:-}
+      MCP_INVENTREE_ALLOWED_TOOLS: ${MCP_INVENTREE_ALLOWED_TOOLS:-search_parts,get_part,list_parts,search_part_categories,list_part_categories,get_stock,get_stock_item,search_stock_locations,get_stock_location,list_stock_locations}
+      MCP_INVENTREE_DEV_TOKEN: ${MCP_INVENTREE_DEV_TOKEN:-}
+      RUNNER_SHARED_SECRET: ${RUNNER_SHARED_SECRET}
+      RUNNER_URL: ${RUNNER_URL:-http://runner:8787}
+      FORWARDER_BASE_URL: ${FORWARDER_BASE_URL:-http://app:8080}
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     depends_on:

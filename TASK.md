@@ -6,7 +6,9 @@ The design is in [CONTEXT.md](CONTEXT.md); this file only says **what to build, 
 
 Implement the tasks **in order**. Each task ends with a working, testable system and states what it exposes to the next one. Don't start a task before the previous one meets its acceptance criteria.
 
-The order follows the architecture review in issue #1: fix the scaffold, prove the risky part (the Agent SDK through the forwarder) early, then build the path of a message.
+The order follows the architecture review in issue #1: fix the scaffold, prove the risky part (the agent reaching MCP servers through the forwarder) early, then build the path of a message.
+
+The runner is built on the **official Claude API SDK** (`@anthropic-ai/sdk`), not the Claude Agent SDK (owner decision, see CONTEXT.md → *The runner*). Every pull request that touches the runner says so.
 
 ![AAH architecture](./AAH_architecture.png)
 
@@ -48,18 +50,20 @@ The order follows the architecture review in issue #1: fix the scaffold, prove t
 
 **Goal:** prove the riskiest part before building the rest. See CONTEXT.md → *The runner* and *The forwarder*.
 
-1. Create `runner/` (TypeScript, pinned Claude Agent SDK version) with `POST /run` as in the contract, the shared secret header, abort on connection close, and the full **lock-down**: `settingSources: []`, `strictMcpConfig: true`, `persistSession: false`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, built-in tools removed, `allowedTools: ["mcp__<server>__*"]`, `permissionMode: "dontAsk"`, `maxTurns`, `maxBudgetUsd`, its own timer.
-2. The **runtime check**: refuse the run if the `system`/`init` message lists any tool not starting with `mcp__`.
-3. A minimal forwarder in Spring at `/mcp/kina`: accepts a handle, replaces `Authorization` with a token taken from configuration (a KINA static token is fine for the spike), forwards the MCP headers, streams `application/json` and `text/event-stream`, filters `tools/list` and blocks `tools/call` by the allowlist.
-4. A runner `Dockerfile`: non-root, read-only filesystem with tmpfs, capabilities dropped, no published port.
+1. ~~The runner's dev container~~ **Done:** `.devcontainer/runner/devcontainer.json` (`typescript-node:24`), with `@anthropic-ai/sdk` installed and pinned in `runner/package.json`.
+2. Add `@modelcontextprotocol/sdk` (pinned) and write `runner/` in TypeScript: `POST /run` as in the contract, the shared secret header, one MCP client per server (Streamable HTTP to the forwarder URL with `Authorization: Bearer <handle>`), tools from `mcpTools()` renamed to `<server>__<tool>`, the Tool Runner (`anthropic.beta.messages.toolRunner`) with `RUNNER_MODEL` / `RUNNER_EFFORT`, refusal handling, the turn cap, the budget from `usage`, its own timer, and abort on connection close.
+3. The **tool surface check**: refuse the run if any tool in the request to Claude is not one of the prefixed MCP tools of the servers in the run.
+4. ~~A minimal forwarder in Spring at `/mcp/kina`~~ **Done, in full** (CONTEXT.md → *The forwarder*): handles, method policy, allowlist, `tools/list` filtering (JSON and event streams), `401` refresh-and-retry, `403`, audit. Tokens come from `MCP_KINA_DEV_TOKEN` until task 4.
+5. A runner `Dockerfile`: non-root, read-only filesystem with tmpfs, capabilities dropped, no published port.
 
 **Acceptance criteria**
 
 - A real run asks KINA a question through the forwarder and returns text, `mcpStatus`, `toolsCalled`, turns, usage and cost.
-- A forced extra built-in tool makes the run fail with `lockdown_violation`.
+- A tool that is not a prefixed MCP tool, added to the request on purpose, makes the run fail with `tool_surface_violation`.
+- Two servers exposing the same tool name both work (prefixing).
 - A non-allowlisted tool is absent from `tools/list` and a call to it gets a JSON-RPC error without reaching KINA.
 - Closing the HTTP connection aborts the run.
-- Write down in the summary anything the SDK did differently from CONTEXT.md (option names, session header, streaming).
+- Write down in the summary anything the SDKs did differently from CONTEXT.md (Tool Runner hooks, MCP session header, streaming). If the Tool Runner can't enforce the limits or abort, switch to a manual loop and say so.
 
 **Exposes:** the runner and the forwarder skeleton.
 

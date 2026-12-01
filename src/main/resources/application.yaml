@@ -34,3 +34,22 @@ management:
 
 app:
   trust-proxy-headers: ${TRUST_PROXY_HEADERS:false}
+  # MCP servers reachable through the forwarder. An empty URL disables a server.
+  mcp:
+    servers:
+      kina:
+        url: ${MCP_KINA_URL:}
+        allowed-tools: ${MCP_KINA_ALLOWED_TOOLS:search_parts,search_parts_batch,get_part,list_distributors}
+        dev-token: ${MCP_KINA_DEV_TOKEN:}
+      inventree:
+        url: ${MCP_INVENTREE_URL:}
+        allowed-tools: ${MCP_INVENTREE_ALLOWED_TOOLS:search_parts,get_part,list_parts,search_part_categories,list_part_categories,get_stock,get_stock_item,search_stock_locations,get_stock_location,list_stock_locations}
+        dev-token: ${MCP_INVENTREE_DEV_TOKEN:}
+  runner:
+    url: ${RUNNER_URL:http://runner:8787}
+    shared-secret: ${RUNNER_SHARED_SECRET}
+    # How the runner reaches this app's forwarder
+    forwarder-base-url: ${FORWARDER_BASE_URL:http://app:8080}
+  forwarder:
+    connect-timeout: 10s
+    upstream-timeout: 2m

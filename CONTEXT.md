@@ -20,7 +20,7 @@ This is **background context**, not a task list. It describes the target design 
 2. **Unknown numbers get nothing.** No reply, no read receipt, no typing indicator, no agent run, no Redis key. Enforced by code, not by agent instructions.
 3. **Each MCP server decides what the user may do.** AAH knows nothing about groups or user rights. It connects to each MCP server as an OAuth client, once per user, in a browser behind the Authentik login, the same way claude.ai does.
 4. **AAH decides what the agent may do.** The agent only reaches MCP servers through a forwarder inside the Spring app, which allows only an explicit allowlist of read-only tools per server.
-5. **Keep it simple.** One Spring application owns everything. The Claude Agent SDK runs in a small stateless runner that Spring calls over local HTTP. No message broker.
+5. **Keep it simple.** One Spring application owns everything. The agent runs in a small stateless runner, built on the **official Claude API SDK** (`@anthropic-ai/sdk`), that Spring calls over local HTTP. No message broker.
 
 ---
 
@@ -30,7 +30,7 @@ This is **background context**, not a task list. It describes the target design 
 |---|---|
 | **WhatsApp Cloud API** (Meta) | Delivers user messages to the webhook and sends the app's messages to users. Official API only. |
 | **AAH app** (Spring Boot, this repo) | The whole application: webhook, sender identification (directory sync), connect page, MCP tokens, the **forwarder**, conversation history, limits, calling the runner, delivering replies, audit. The only component with WhatsApp credentials and user tokens. |
-| **Runner** (TypeScript, Claude Agent SDK, `runner/` in this repo) | Runs one agent run per HTTP call. Owns nothing: no database, no Redis, no WhatsApp credentials, no list of MCP servers, no knowledge of users. Its only secret is the Anthropic API key. Internal network only. |
+| **Runner** (TypeScript, official Claude API SDK `@anthropic-ai/sdk`, `runner/` in this repo) | Runs one agent run per HTTP call. Owns nothing: no database, no Redis, no WhatsApp credentials, no list of MCP servers, no knowledge of users. Its only secret is the Anthropic API key. Internal network only. |
 | **Authentik** | Identity provider. Source of truth for users and their phone numbers (user attribute). Logs users in on the connect page and on the MCP servers. |
 | **PostgreSQL** | MCP connections (encrypted tokens), registered OAuth clients, conversation history, audit. |
 | **Redis** | Webhook dedupe and OAuth `state` only. |
@@ -104,7 +104,7 @@ Read receipts or typing indicators, if added, are sent only for known users, aft
    - global off switch `AGENT_ENABLED`;
    - per-user limits `USER_MESSAGES_PER_MINUTE`, `USER_MESSAGES_PER_DAY`, and a global `DAILY_BUDGET_USD`;
    - **one run in flight per user**: messages that arrive meanwhile are appended to that user's next turn;
-   - a global cap `MAX_CONCURRENT_RUNS` (each run is a subprocess, about 1 GiB and one CPU); a short bounded wait (`RUN_QUEUE_WAIT`), then a "ocupat, încearcă din nou" reply.
+   - a global cap `MAX_CONCURRENT_RUNS` (each run holds an API stream and MCP sessions open for up to `RUN_TIMEOUT`); a short bounded wait (`RUN_QUEUE_WAIT`), then a "ocupat, încearcă din nou" reply.
 2. Load recent history (flow 6).
 3. Create a **per-run handle** for each connected MCP server (random, mapped to one user and one request, removed when the run ends or times out).
 4. `POST /run` to the runner (contract below), with a wall-clock timeout `RUN_TIMEOUT`, enforced by closing the connection (the runner aborts the run).
@@ -177,9 +177,39 @@ enum McpConnectionStatus { CONNECTED, NEEDS_ATTENTION }
 
 ## The runner
 
+### SDK choice: the official Claude API SDK
+
+The runner uses the **official Claude API SDK for TypeScript, `@anthropic-ai/sdk`**, not the Claude Agent SDK (`@anthropic-ai/claude-agent-sdk`). This is an owner decision.
+
+- The Agent SDK is Claude Code packaged as a library: it starts a `claude` subprocess with a shell, file and web tools that would have to be locked down and checked on every run. The Claude API SDK has **no built-in tools at all**: the model only ever sees the tools the runner sends in the request. The attack surface is smaller by construction, and there is nothing to lock down inside the process.
+- The cost is that the runner owns the small amount of glue the Agent SDK would have provided: an MCP client per server, the tool loop, and the limits.
+
+Building blocks (pinned versions in `runner/package.json`):
+
+- **`@anthropic-ai/sdk`**: the Messages API. The tool loop uses the SDK's **Tool Runner** (`anthropic.beta.messages.toolRunner(...)`), or a manual loop if the spike shows the Tool Runner's hooks don't fit.
+- **`@anthropic-ai/sdk/helpers/beta/mcp`**: `mcpTools(tools, mcpClient)` turns the tools listed by an MCP client into runnable tools for the Tool Runner.
+- **`@modelcontextprotocol/sdk`**: the MCP client. One `Client` per server in the request, over Streamable HTTP, pointed at the forwarder URL with `Authorization: Bearer <handle>`.
+
+### How a run works
+
+1. Validate the shared secret and the request.
+2. For each server in `mcpServers`: connect an MCP client to its forwarder URL with the handle, `initialize`, then `tools/list` (already filtered by the forwarder). A server that fails to connect is reported as `failed` and left out; the run continues without it.
+3. Build the tool list. Tool names are prefixed with the server name (`kina__search_parts`, `inventree__get_part`), because two servers can expose the same tool name; the runner maps the prefixed name back to the right client when Claude calls it.
+4. **Tool surface check:** every tool in the request to Claude must be one of those prefixed MCP tools. No server tools (web search, web fetch, code execution) and no other client tools are ever added. If the check fails, the run is refused (`tool_surface_violation`).
+5. Call Claude through the Tool Runner with the system prompt, the history (as plain text messages) and the user's message. Tool results from the forwarder go back to Claude as tool results; a refused or failed call is an `is_error` result that the agent reports plainly.
+6. Stop on the final answer, on the turn cap, on the budget, or on the timer; close the MCP clients; return the result.
+
+### Model settings
+
+- Model: `RUNNER_MODEL`, from `.env`, required (the example value is `claude-opus-5-5`). No default in code; the runner refuses to start without it.
+- Thinking: adaptive (always on for this model); depth set with `RUNNER_EFFORT`, from `.env`, required (example `medium`).
+- Refusals: always check `stop_reason` before reading the content. Server-side refusal fallbacks (beta `server-side-fallback-2026-07-01`, `fallbacks: "default"`) are requested only for models that offer them (not Claude Haiku 5.5); a refusal that ends the run returns `error: "refusal"`.
+- Each model the runner may use needs an entry in `runner/src/pricing.ts` (prices, fallback support); the runner refuses to start with an unknown model.
+- `max_tokens` large enough not to cut answers (streaming, `finalMessage()`); answers to WhatsApp are short by instruction in the system prompt, not by truncation.
+
 ### Contract
 
-`POST /run` (plain HTTP, returns when the run ends; Spring cancels by closing the connection, the runner aborts with `abortController`). Every call carries the shared secret header `X-Runner-Secret`.
+`POST /run` (plain HTTP, returns when the run ends; Spring cancels by closing the connection, and the runner aborts the in-flight API request and closes the MCP clients with an `AbortController`). Every call carries the shared secret header `X-Runner-Secret`.
 
 Request:
 
@@ -201,32 +231,32 @@ Response:
   "requestId": "uuid",
   "text": "...",
   "mcpStatus": { "kina": "connected" },
-  "toolsCalled": [ "mcp__kina__search_parts" ],
+  "toolsCalled": [ "kina__search_parts" ],
   "numTurns": 3,
-  "usage": { "...": "modelUsage from the SDK result" },
+  "usage": { "inputTokens": 0, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0 },
   "costUsd": 0.012,
   "error": null
 }
 ```
 
-`error` is a short type (`timeout`, `budget`, `max_turns`, `lockdown_violation`, `internal`), never a stack trace.
+`error` is a short type (`timeout`, `budget`, `max_turns`, `refusal`, `tool_surface_violation`, `internal`), never a stack trace. `usage` is summed over every API response of the run; `costUsd` is computed from it with the model's prices.
 
-### Lock-down (in code, on every run)
+### Safety rules in the runner
 
-The Agent SDK is Claude Code underneath: each run starts a `claude` subprocess with a shell, file and web tools unless they are removed. Tool output is untrusted text, and the process holds the API key.
-
-- `settingSources: []`, `strictMcpConfig: true`, `persistSession: false`; `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` in the environment.
-- Remove all built-in tools from the model's context (`tools` / `disallowedTools`), not just from the approved list.
-- `allowedTools: ["mcp__<server>__*"]` for each server in the request; `permissionMode: "dontAsk"`. Never `bypassPermissions`.
-- The runner does not filter MCP tools (the forwarder does). A refused call is a normal tool error that the agent reports plainly.
-- **Runtime check:** the SDK's first message (`system` / `init`) lists the model's tools. If any name does not start with `mcp__`, the runner refuses the run (`lockdown_violation`). This also catches built-in tools added by a later SDK version.
-- Limits as a second line behind Spring: `maxTurns`, `maxBudgetUsd` (an estimate), its own timer (the SDK has no wall-clock timeout), `MCP_TOOL_TIMEOUT`.
-- The SDK does not fail when an MCP server is unreachable; it marks it `failed` and continues. The runner returns each server's status.
-- Pin the SDK version (the CLI is bundled with it).
+- The runner has no tools of its own and no filesystem or network access beyond `api.anthropic.com` and the forwarder. It stores nothing: no sessions, no files, no history between calls.
+- The **tool surface check** (step 4 above) runs on every run.
+- It does not filter MCP tools; the forwarder does.
+- Limits as a second line behind Spring: the turn cap, the budget (from `usage` after each API response; an estimate, can be exceeded by one response) and its own wall-clock timer.
+- Tool output is untrusted text. It only ever reaches Claude as a tool result, never as instructions in the system prompt.
+- Pin the SDK versions; upgrade them deliberately.
 
 ### Container
 
 Non-root, read-only filesystem with a tmpfs, capabilities dropped, no published port, outbound traffic only to `api.anthropic.com` and the Spring app.
+
+### Development
+
+`.devcontainer/runner/devcontainer.json` defines the runner's dev container (`typescript-node:24`, opens in `runner/`, loads the repository's `.env` into the container).
 
 ---
 
@@ -239,6 +269,7 @@ Non-root, read-only filesystem with a tmpfs, capabilities dropped, no published 
 | Directory sync instead of per-number lookups. | Authentik's attribute filter is an exact match, so it can't normalize; the sync also detects duplicates and keeps unknown numbers off Authentik. |
 | User key = Authentik UUID, also the OIDC `sub`. | One immutable identifier on both sides; usernames can be reused. |
 | One Spring app + stateless runner over local HTTP; no broker. | The broker only moved credentials through a queue to reach one run. Simpler, and tokens never leave Spring. |
+| Runner built on the official Claude API SDK (`@anthropic-ai/sdk`) with an MCP client and the Tool Runner, not the Claude Agent SDK. | No built-in tools, no subprocess, nothing to lock down: the model sees only the tools the runner sends. The runner owns a little glue (MCP clients, loop, limits) instead. |
 | Forwarder with a per-run handle instead of giving the runner tokens. | Spring always uses the current token, can refresh mid-run, and the handle is useless outside the forwarder or after the run. |
 | Read-only tool allowlist in the forwarder. | The MCP server decides what the user may do; the forwarder decides what the agent may do. A new tool is unavailable until listed. |
 | Narrowest scopes, `resource` parameter, discovery, dynamic registration. | Matches how KINA, InvenTree and the wiki actually behave; a stored token carries no more rights than the agent uses. |
@@ -251,7 +282,7 @@ Non-root, read-only filesystem with a tmpfs, capabilities dropped, no published 
 
 - A message in flight is lost on a restart of the app or the runner.
 - With read-only tools, no network or file tools, and replies only to the requesting user, the remaining risk of untrusted tool output is a **misleading answer**.
-- `maxBudgetUsd` is an estimate and can be exceeded slightly.
+- `maxBudgetUsd` is checked after each API response, so a run can exceed it by one response.
 
 ---
 
@@ -374,7 +405,7 @@ MCP_INVENTREE_SCOPES=g:read r:view:part r:view:part_category r:view:stock r:view
 # Comma-separated tools the agent may call; everything else is blocked
 MCP_INVENTREE_ALLOWED_TOOLS=search_parts,get_part,list_parts,search_part_categories,list_part_categories,get_stock,get_stock_item,search_stock_locations,get_stock_location,list_stock_locations
 
-# Runner (Claude Agent SDK service)
+# Runner (official Claude API SDK service)
 RUNNER_URL=http://runner:8787
 # Shared secret sent on every call to the runner
 RUNNER_SHARED_SECRET=change-me
@@ -382,6 +413,10 @@ RUNNER_SHARED_SECRET=change-me
 FORWARDER_BASE_URL=http://app:8080
 # Anthropic API key (read by the runner only)
 ANTHROPIC_API_KEY=change-me
+# Claude model the runner uses
+RUNNER_MODEL=claude-opus-5-5
+# Thinking depth: low, medium, high, xhigh or max
+RUNNER_EFFORT=medium
 
 # Agent limits
 # Set to false to stop all agent runs
@@ -457,7 +492,7 @@ TRUST_PROXY_HEADERS=true
 - MCP connections are made only on the connect page, behind Authentik login: PKCE S256, random single-use `state` bound to the session user, `resource` parameter, narrowest scopes.
 - The runner never holds a user token; it only gets per-run handles that work at the forwarder during that run.
 - The forwarder allows only the listed JSON-RPC methods and allowlisted tools, by name; batches are rejected; the upstream URL comes from configuration.
-- The runner is locked down (no settings, no built-in tools, no persisted sessions) and checks its tool list on every run.
+- The runner sends Claude only the MCP tools it got through the forwarder (prefixed `<server>__<tool>`), checks that on every run, and stores nothing.
 - No WhatsApp, Authentik, MCP or Anthropic secrets in logs or chat. MCP tokens encrypted at rest. No message text or tool results in logs.
 - Public endpoints: `/webhook` (excluded from CSRF), the OIDC login endpoints, `/connect/**` callbacks, and the actuator health endpoint. `/mcp/**` is internal only.
 - The app refuses to start with unresolved or `change-me` settings.
@@ -491,8 +526,9 @@ TRUST_PROXY_HEADERS=true
 3. The architecture review in issue #1 is accepted in full: one Spring app plus a stateless runner, the forwarder with a read-only tool allowlist, silent drop of unknown numbers, directory sync, and the rest.
 4. `claude_account` is dropped (nothing consumed it).
 5. Usernames cannot be renamed in Authentik (still, nothing is keyed by username).
+6. The runner uses the **official Claude API SDK** (`@anthropic-ai/sdk`), not the Claude Agent SDK. The pull request that introduces the runner must say so.
 
 ## Open points
 
-- The spike (TASK.md, task 2) must confirm that the Agent SDK's MCP client works through the forwarder (streamed responses, `Mcp-Session-Id`) and that the lock-down check holds.
+- The spike (TASK.md, task 2) must confirm that `@modelcontextprotocol/sdk`'s Streamable HTTP client works through the forwarder (streamed responses, `Mcp-Session-Id`), that `mcpTools()` + the Tool Runner work with prefixed tool names, and that the turn cap, budget and abort can be enforced with the Tool Runner (otherwise use a manual loop).
 - WhatsApp business-scoped user ids: whether to remember a user's BSUID the first time it arrives together with a known number. Until decided, a message without a phone number is unknown.
