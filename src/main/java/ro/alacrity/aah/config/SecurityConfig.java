@@ -1,4 +1,4 @@
-package ro.alacrity.alacirtyagentharness.config;
+package ro.alacrity.aah.config;
 
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
@@ -16,14 +16,20 @@ public class SecurityConfig {
     @Bean
     public SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
         http
-            .authorizeHttpRequests(auth -> auth.anyRequest().authenticated())
+            .authorizeHttpRequests(auth -> auth
+                // Health is public so Docker and the reverse proxy can probe it. Actuator only exposes
+                // "health" (see application.yaml) and shows no details to anonymous callers.
+                .requestMatchers("/actuator/health", "/actuator/health/**").permitAll()
+                .anyRequest().authenticated())
             .oauth2Login(Customizer.withDefaults())
             .headers(headers -> headers
+                // No inline scripts and images only from this origin: this page starts OAuth flows,
+                // so injected scripts or tracking images must not run.
                 .contentSecurityPolicy(csp -> csp.policyDirectives(
                     "default-src 'self'; " +
+                    "script-src 'self'; " +
                     "style-src 'self' 'unsafe-inline'; " +
-                    "script-src 'self' 'unsafe-inline'; " +
-                    "img-src 'self' http: https: data:; " +
+                    "img-src 'self'; " +
                     "connect-src 'self'; " +
                     "form-action 'self'; " +
                     "frame-ancestors 'none'; " +

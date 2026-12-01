@@ -1,0 +1,2 @@
+org.springframework.boot.diagnostics.FailureAnalyzer=\
+ro.alacrity.aah.config.InvalidSettingsFailureAnalyzer
