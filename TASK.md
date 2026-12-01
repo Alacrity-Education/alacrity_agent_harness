@@ -1,443 +1,167 @@
-# AAH – WhatsApp channel, from the user to the Claude SDK microservice
+# AAH – implementation tasks
 
 ## How to read this document
 
-The tasks follow the path of a message: **User → WhatsApp → middleware → Authentik → MCP access → broker → Claude SDK microservice → back to the user.**
+The design is in [CONTEXT.md](CONTEXT.md); this file only says **what to build, in which order**. Where a task is short, the details are in CONTEXT.md and the task points there.
 
-Implement them **in order**. Each task:
+Implement the tasks **in order**. Each task ends with a working, testable system and states what it exposes to the next one. Don't start a task before the previous one meets its acceptance criteria.
 
-- builds on the interfaces exposed by the previous one;
-- ends with a working, testable system;
-- states what it **exposes** to the next task.
-
-Don't start a task before the previous one meets its acceptance criteria.
+The order follows the architecture review in issue #1: fix the scaffold, prove the risky part (the Agent SDK through the forwarder) early, then build the path of a message.
 
 ![AAH architecture](./AAH_architecture.png)
 
-## Before you start (applies to all tasks)
+> Diagram source: [AAH_architecture.drawio](AAH_architecture.drawio). Re-export the PNG whenever it changes.
 
-1. Inspect the repository:
-   - build tool, Java version and Spring Boot version;
-   - package layout;
-   - existing Spring Security config;
-   - whether Redis is already configured;
-   - where the Claude SDK microservice lives and in which language.
-2. Follow the existing conventions. Don't add dependencies that already exist. Don't upgrade Spring Boot.
-3. If something here conflicts with existing code, **stop and report it**. Don't silently work around it.
-4. The owner is fairly new to Spring Boot. Write clear, idiomatic code with short comments explaining *why* in the security-sensitive parts.
-5. All secrets come from environment variables. Nothing secret goes into committed config.
+## Before every task
 
-## Global decisions (do not change without asking)
-
-- WhatsApp: **official Cloud API only**. No unofficial WhatsApp Web libraries. No WhatsApp SDK dependency: use Spring `RestClient` + Jackson. The Graph API version is a property (default `v26.0`).
-- No token, password or secret is ever sent through the WhatsApp chat.
-- Only the middleware talks to WhatsApp. The Claude SDK service never gets WhatsApp credentials.
-- Authentik is **not** called on every message. Identity and access are resolved at login and refreshed periodically.
-- Redis holds the middleware state and acts as the broker (Redis Streams).
+1. Read CONTEXT.md and inspect the repo (Maven, Java 27, Spring Boot 4.2.0, package layout, Security config, `runner/`).
+2. Follow existing conventions. Don't add dependencies that already exist. Don't upgrade Spring Boot.
+3. If something conflicts with existing code, **stop and report it**.
+4. Every change comes with tests (unit, WireMock, Testcontainers) and keeps `.env.example` in sync.
+5. End with a short summary: what was done, deviations, open issues.
 
 ---
 
-## Task 1: Connect the middleware to WhatsApp
+## Task 1: Fix the scaffold
 
-**Goal:** the middleware receives WhatsApp messages and can reply. There is no authentication yet, so only test numbers can use it.
+**Goal:** a clean base that starts only with valid configuration.
 
-### Configuration
+1. Rename the package `ro.alacrity.alacirtyagentharness` → `ro.alacrity.aah`, and the artifact `alacirtyagentharness` → `aah` (application class, test class, `spring.application.name`).
+2. Replace `.env.example` (currently MeetMaster's) with the variables the app reads **now** (database, Redis if added, OIDC, `TRUST_PROXY_HEADERS`), in the format of CONTEXT.md. Later tasks add their own variables.
+3. Authentik login: use `issuer-uri` (`OIDC_ISSUER_URI`) instead of the four endpoint variables, so the ID token's `iss` is checked. Principal name from `sub`, not from the display-name claim.
+4. `RequiredSettingsValidator`: refuse to start if any bound `app.*` or OIDC setting still contains `${` or equals `change-me`.
+5. Remove `HealthController` (it returns `"startus"`); add Spring Boot Actuator and expose only `health`.
+6. `SecurityConfig`: health is public; everything else stays behind login for now. Tighten the CSP: no inline scripts, images only from `'self'`.
+7. Remove the `DataSourceAutoConfiguration` exclude; add Flyway with an empty baseline migration.
+8. `deploy/docker-compose.yml`: add the app service and Redis; publish nothing for PostgreSQL and Redis; bind the app to `127.0.0.1`. Add a `Dockerfile` for the app.
+9. `.gitignore`: stop ignoring `mvnw*` (the wrapper is committed).
 
-```yaml
-alacrity_agent_harness:
-  whatsapp:
-    api-version: ${WA_API_VERSION:v26.0}
-    phone-number-id: ${WA_PHONE_NUMBER_ID}
-    access-token: ${WA_ACCESS_TOKEN}     # System User permanent token
-    app-secret: ${WA_APP_SECRET}         # X-Hub-Signature-256
-    verify-token: ${WA_VERIFY_TOKEN}     # webhook handshake
-    bot-number: ${WA_BOT_NUMBER}         # used later for the wa.me redirect
-    dev-allowlist: ${WA_DEV_ALLOWLIST:}  # comma-separated wa_ids, used only until Task 2
-```
+**Acceptance criteria**
 
-Bind it to a validated `@ConfigurationProperties` record, `WhatsAppProperties`.
-
-### Implement
-
-1. **`GET /webhook`**: Meta handshake. If `hub.mode == "subscribe"` and `hub.verify_token` matches, return `hub.challenge` as plain text. Otherwise return 403.
-2. **`POST /webhook`**:
-   - Read the body as **raw bytes**.
-   - Verify `X-Hub-Signature-256` = `"sha256=" + hex(HMAC-SHA256(appSecret, body))` with `MessageDigest.isEqual`. If the header is missing or invalid, return 401 and log at WARN without the body.
-   - Parse `entry[].changes[].value.messages[]`. Ignore `statuses[]`.
-   - Dedupe by message `id`: `SET wamid:{id} 1 NX EX 86400`.
-   - Hand each message to a `MessageHandler` **asynchronously**, through a bounded executor. Return 200 immediately.
-3. **`InboundMessage`** record:
-   - `waId` (from `from`), `messageId`, `timestamp`, `type`;
-   - `text` for type `text`;
-   - `buttonReplyId` for type `interactive` / `button_reply`.
-4. **`WhatsAppClient`**: a `RestClient` with base URL `https://graph.facebook.com/{version}/{phoneNumberId}` and a Bearer token. It exposes:
-   - `sendText(waId, text)`: splits text longer than 4096 characters, preferring paragraph or sentence boundaries;
-   - `sendButtons(waId, bodyText, List<Button>)`: an interactive message with reply buttons.
-
-   Retry 5xx/429 with backoff. Don't retry 4xx. Never log the access token.
-5. **`MessageHandler` interface**: `void handle(InboundMessage msg)`. For this task, implement `DevEchoHandler`:
-   - if `waId` is in `dev-allowlist`, echo the text back;
-   - otherwise ignore the message.
-
-   The handler is replaced in Task 2.
-6. **Security config**: `/webhook` is `permitAll` and excluded from CSRF. Everything else stays as it is.
-7. **`BotMessages`**: user-facing texts in a properties file with Romanian defaults, so they can change without touching code.
-
-### Exposes to Task 2
-
-`InboundMessage`, `WhatsAppClient`, the `MessageHandler` interface and the `BotMessages` texts.
-
-### Acceptance criteria
-
-- Valid signature → 200. Tampered body → 401. Missing header → 401.
-- The handshake works with the right token and returns 403 with a wrong one.
-- A duplicate message id is handled once.
-- WireMock tests check the JSON sent for text, buttons and long-text splitting.
-- Manual check: through an ngrok/cloudflared tunnel, a message from an allowlisted number gets echoed back.
-
-### Setup to document in the README
-
-1. Create a Meta Business app with the WhatsApp product. Note the `phone_number_id`.
-2. Generate a permanent token from a **System User**.
-3. Note the App Secret.
-4. Set the webhook to `https://<middleware>/webhook` with the verify token and subscribe to `messages`.
-5. For local development, use a tunnel.
+- A test starts the context with a missing variable and one set to `change-me`, and both fail with a clear message.
+- A test with a complete configuration (Testcontainers PostgreSQL) starts, and `/actuator/health` is `UP` without login.
+- `docker compose config` shows no published ports for PostgreSQL and Redis.
 
 ---
 
-## Task 2: Authenticate the user through the middleware with Authentik
+## Task 2: Spike – runner through a minimal forwarder, against KINA
 
-**Goal:** only users who linked their `wa_id` to an Authentik account can use the bot. The login link the bot sends points **directly** to Authentik.
+**Goal:** prove the riskiest part before building the rest. See CONTEXT.md → *The runner* and *The forwarder*.
 
-### Configuration
+1. Create `runner/` (TypeScript, pinned Claude Agent SDK version) with `POST /run` as in the contract, the shared secret header, abort on connection close, and the full **lock-down**: `settingSources: []`, `strictMcpConfig: true`, `persistSession: false`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, built-in tools removed, `allowedTools: ["mcp__<server>__*"]`, `permissionMode: "dontAsk"`, `maxTurns`, `maxBudgetUsd`, its own timer.
+2. The **runtime check**: refuse the run if the `system`/`init` message lists any tool not starting with `mcp__`.
+3. A minimal forwarder in Spring at `/mcp/kina`: accepts a handle, replaces `Authorization` with a token taken from configuration (a KINA static token is fine for the spike), forwards the MCP headers, streams `application/json` and `text/event-stream`, filters `tools/list` and blocks `tools/call` by the allowlist.
+4. A runner `Dockerfile`: non-root, read-only filesystem with tmpfs, capabilities dropped, no published port.
 
-```yaml
-aah:
-  authentik:
-    issuer-uri: ${AUTHENTIK_ISSUER_URI}   # https://auth.example.com/application/o/<slug>/
-    base-url: ${AUTHENTIK_BASE_URL}       # https://auth.example.com
-    client-id: ${AUTHENTIK_CLIENT_ID}
-    client-secret: ${AUTHENTIK_CLIENT_SECRET}
-    redirect-uri: ${AUTHENTIK_REDIRECT_URI}   # https://<middleware>/oidc/callback
-    scopes: openid profile email offline_access
-  linking:
-    state-ttl: 10m
-    binding-ttl: 30d
-    revalidate-every: 1h
-    link-resend-cooldown: 60s
-    refresh-token-key: ${LINKING_REFRESH_TOKEN_KEY}
-    refresh-token-salt: ${LINKING_REFRESH_TOKEN_SALT}
-```
+**Acceptance criteria**
 
-Add `spring-security-oauth2-jose` if it is missing. **Do not** use Spring's `oauth2Login`, because it binds the OIDC state to the browser session.
+- A real run asks KINA a question through the forwarder and returns text, `mcpStatus`, `toolsCalled`, turns, usage and cost.
+- A forced extra built-in tool makes the run fail with `lockdown_violation`.
+- A non-allowlisted tool is absent from `tools/list` and a call to it gets a JSON-RPC error without reaching KINA.
+- Closing the HTTP connection aborts the run.
+- Write down in the summary anything the SDK did differently from CONTEXT.md (option names, session header, streaming).
 
-### Implement
-
-1. **`UserIdentity`** record: `sub`, `username`, `email`, `groups`.
-2. **Binding store** (Redis hash `binding:{wa_id}`):
-
-   ```java
-   record Binding(String waId, UserIdentity identity, BindingStatus status, // PENDING_CONFIRMATION, ACTIVE
-                  Instant createdAt, Instant expiresAt, Instant revalidateAt,
-                  String encryptedRefreshToken) {}
-   ```
-
-   - Operations: `find`, `savePending`, `activate`, `update`, `delete`, `findDueForRevalidation(now)`. The last one uses a sorted set `binding:revalidate` scored by `revalidateAt`.
-   - Encrypt the refresh token with Spring Security Crypto (`Encryptors.delux(key, salt)`). Never log it.
-3. **`LoginUrlFactory.create(waId)`**:
-   - If `linkpending:{wa_id}` points to a still-valid state, return the **same** URL.
-   - Otherwise generate `state`, `nonce` and `code_verifier` (32 bytes from `SecureRandom`, base64url without padding) and compute `code_challenge = base64url(SHA-256(verifier))`.
-   - Store `oidc:{state}` → `{waId, codeVerifier, nonce}` and `linkpending:{wa_id}` → state, both with TTL `state-ttl`.
-   - Build `{base-url}/application/o/authorize/` with `client_id`, `response_type=code`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge` and `code_challenge_method=S256`.
-4. **`GET /oidc/callback`** (`permitAll`):
-   1. If there is an `error` parameter, consume the state and show a "login cancelled" page.
-   2. Run `GETDEL oidc:{state}`. If it is missing, return a 400 "link expired or already used" page. Delete `linkpending:{wa_id}`.
-   3. Exchange the code at `{base-url}/application/o/token/`: `authorization_code` grant with `code_verifier`, client credentials through HTTP Basic.
-   4. Validate the ID token with a `JwtDecoder` built from `issuer-uri`. Add an `aud` validator (must contain `client-id`) and check that `nonce` matches. Any failure → 400 page, WARN log, no binding.
-   5. Build the `UserIdentity`. Call `savePending` with the encrypted refresh token.
-   6. Send the buttons "Te-ai conectat ca {username}. Tu ai fost?" with ids `link_yes` = **Da** and `link_no` = **Nu**.
-   7. Respond with `302` to `https://wa.me/{bot-number}`.
-5. **`AuthenticatedMessageDispatcher implements MessageHandler`**. It replaces `DevEchoHandler`, and the dev allowlist is removed.
-
-   | Binding state | Incoming | Action |
-   |---|---|---|
-   | none / expired (delete first) | anything | send the login link (respect `link-resend-cooldown`) |
-   | `PENDING_CONFIRMATION` | `link_yes` | `activate`, send welcome |
-   | `PENDING_CONFIRMATION` | `link_no` | `delete`, send "legătura a fost anulată" |
-   | `PENDING_CONFIRMATION` | other | resend buttons |
-   | `ACTIVE` | text `/logout` | revoke the refresh token at `/application/o/revoke/` (best effort), `delete`, confirm |
-   | `ACTIVE` | text | call `AuthenticatedMessageHandler.handle(Binding, InboundMessage)` |
-   | `ACTIVE` | unsupported type | reply "doar mesaje text deocamdată" |
-
-   For this task, `AuthenticatedMessageHandler` replies "Salut {username}" so the flow can be tested end to end.
-6. **Revalidation job** (`@Scheduled`, every `revalidate-every`). For each binding that is due:
-   - **Refresh succeeds:** store the rotated refresh token, if one is returned. Call the userinfo endpoint `{base-url}/application/o/userinfo/` with the new access token and update `UserIdentity` (especially `groups`). Push `revalidateAt` forward.
-   - **`invalid_grant`:** delete the binding and notify the user (best effort; it may fail outside the 24h window).
-   - **No refresh token:** delete the binding once `expiresAt` has passed.
-
-   Expose a hook `onIdentityRefreshed(Binding)` for Task 3.
-
-### Exposes to Task 3
-
-`UserIdentity`, `Binding`, `BindingStore`, the `AuthenticatedMessageHandler` interface and the `onIdentityRefreshed` hook.
-
-### Acceptance criteria
-
-- WireMock fakes Authentik's token, JWKS, userinfo and revoke endpoints, with JWTs signed by a test RSA key.
-- A state is accepted once only. Wrong `nonce`, `aud`, `iss` or an expired token are each rejected.
-- `error=access_denied` is handled.
-- Every row of the dispatcher table has a unit test.
-- Revalidation is tested on the success path, on `invalid_grant` and on expiry.
-- No tokens in the logs.
-- Manual check: an unknown number gets the link, logs in, presses Da, then gets "Salut {username}".
-
-### Setup to document in the README
-
-1. In Authentik, create an OAuth2/OpenID provider:
-   - **confidential** client;
-   - strict redirect URI;
-   - scopes `openid profile email offline_access`.
-2. **Select an RS256 signing key** on the provider. Without one, tokens are HS256 and JWKS validation fails.
-3. Create an application for the provider. Its slug defines the issuer URL.
-4. Check that the `profile` scope mapping returns `groups`. Authentik's default mapping does, but confirm it on your version.
+**Exposes:** the runner and the forwarder skeleton.
 
 ---
 
-## Task 3: Resolve the user's access to the MCP servers
+## Task 3: Webhook, directory sync and silent drop
 
-**Goal:** for each authenticated user, the middleware knows which MCP servers (KINA, Inventree, …) they may use and whether they have read-only or read-write access. Authentik is the source of truth, through group membership.
+**Goal:** the app receives WhatsApp messages, knows who sent them, and ignores everyone else completely. See CONTEXT.md → *Identity* and *Flows 1, 2, 5*.
 
-### Model
+1. `WhatsAppProperties` and the WhatsApp variables in `.env.example`.
+2. `GET /webhook`: Meta handshake (`hub.mode=subscribe` and matching `hub.verify_token` → `hub.challenge`, otherwise `403`).
+3. `POST /webhook` in the order of CONTEXT.md flow 1: signature on raw bytes → parse → identify → **unknown: 200 and stop** → stale check (`INBOUND_MAX_AGE`) → dedupe → async handling on a bounded executor. `/webhook` is public and excluded from CSRF.
+4. `DirectorySyncJob` + `AuthentikUserClient` + `PhoneNumbers`: read all users with the phone attribute, normalize to E.164, reject invalid values, map duplicates to nobody, skip inactive users, keep the last good map on failure.
+5. `WhatsAppClient` (`RestClient`, Graph API version as a property): `sendText` with splitting at 4096 characters and link previews off; retry 5xx/429 with backoff, never 4xx; never log the token.
+6. `MarkdownToWhatsApp` conversion.
+7. `BotMessages` with Romanian defaults.
+8. For known users, a placeholder `MessageHandler` that replies "Salut {displayName}" (replaced in task 5).
 
-```java
-enum McpAccessLevel { NONE, READ, READ_WRITE }
+**Acceptance criteria**
 
-record McpAccessProfile(Map<String, McpAccessLevel> servers, Instant resolvedAt) {
-    McpAccessLevel levelFor(String server) { return servers.getOrDefault(server, McpAccessLevel.NONE); }
-}
-```
+- Valid signature → `200`; tampered body or missing header → `401`. Handshake works and returns `403` with a wrong token.
+- **A test that fails if an unknown sender causes any call to the Graph API, any Redis key or any runner call**, for each unknown case: no phone number, unparsable number, no account, duplicate number, inactive account.
+- Messages older than `INBOUND_MAX_AGE` are dropped; a duplicate message id is handled once.
+- Sync tests (WireMock Authentik): normalization, invalid value rejected, duplicate → nobody, Authentik down keeps the last map.
+- WireMock tests for the JSON sent: text, long-text splitting, link previews off.
+- Manual check through a tunnel: a registered number gets "Salut …", an unregistered one gets nothing (no blue ticks).
 
-### Configuration (group → access mapping)
-
-```yaml
-aah:
-  mcp:
-    servers:
-      kina:
-        read-groups: [aah-kina-read]
-        write-groups: [aah-kina-write]
-      inventree:
-        read-groups: [aah-inventree-read]
-        write-groups: [aah-inventree-write]
-    require-any-access: false   # if true, users with NONE everywhere cannot use the bot
-```
-
-Resolution rules:
-
-- A user in any `write-groups` → `READ_WRITE` (write implies read).
-- Else a user in any `read-groups` → `READ`.
-- Else → `NONE`.
-- A server missing from the config means `NONE` for everyone. The default is deny.
-
-### Implement
-
-1. **`McpAccessResolver.resolve(UserIdentity) -> McpAccessProfile`**: a pure function from groups and config. No I/O.
-2. **`McpAccessService`** with these methods:
-   - `McpAccessProfile getProfile(String waId)`: reads the profile cached on the binding. It **never** calls Authentik.
-   - `McpAccessLevel getLevel(String waId, String server)`.
-   - `boolean canRead(String waId, String server)` / `boolean canWrite(String waId, String server)`.
-   - `void refresh(Binding binding)`: re-resolves from `binding.identity().groups()` and saves.
-3. Store the `McpAccessProfile` on the `Binding`. Compute it:
-   - at linking time, when the binding becomes `ACTIVE`;
-   - in the `onIdentityRefreshed` hook from Task 2.
-
-   So a group change in Authentik propagates within at most `revalidate-every`.
-4. If `require-any-access` is true and the profile is `NONE` for every server, refuse at confirmation time with "contul tău nu are acces la bot" and delete the binding.
-5. New bot command **`/acces`**: replies with the user's current access, e.g. "KINA: citire și scriere, Inventree: doar citire". It helps users and admins debug group setup.
-6. Log access changes at INFO: `wa_id` hash, server, old → new level. No PII beyond the username.
-
-### Exposes to Task 4
-
-`McpAccessService`, `McpAccessProfile` and `McpAccessLevel`.
-
-### Acceptance criteria
-
-- Unit tests for the resolver: write implies read, unknown server → NONE, multiple groups, empty groups.
-- Integration test: a revalidation that returns different `groups` updates the profile.
-- `require-any-access` is tested both ways.
-- `/acces` prints the correct summary.
-
-### Setup to document in the README
-
-Create the groups in Authentik and add users to them. Explain that changes take effect within `revalidate-every`, or immediately after `/logout` + login.
+**Exposes:** `InboundMessage`, `UserIdentity`, `DirectoryService`, `WhatsAppClient`, `MessageHandler`, `BotMessages`.
 
 ---
 
-## Task 4: Send authenticated requests to the Claude SDK microservice
+## Task 4: Connect page against KINA
 
-**Goal:** an `ACTIVE` user's text message reaches the Claude SDK microservice together with the user's identity and MCP access profile.
+**Goal:** a user connects KINA once in the browser; the app holds the tokens and refreshes them safely. See CONTEXT.md → *Flow 4* and *Token refresh rules*.
 
-### Configuration
+1. `/connect` behind the Authentik login, keyed by the user UUID (`sub`). States: Conectat / Neconectat / Necesită reconectare.
+2. Discovery from `MCP_<SERVER>_URL` (protected-resource metadata → authorization server metadata).
+3. Dynamic client registration once per server, stored in `mcp_oauth_client`; re-register on `invalid_client`. Support client auth `client_secret_basic` and `none`.
+4. Authorization code + PKCE S256 with `resource` on authorize and token requests, and the configured narrowest scopes. Prefer Spring Security's OAuth2 client support (`OAuth2AuthorizedClientManager`, an encrypted JPA-backed `OAuth2AuthorizedClientService`).
+5. `McpTokenService`: refresh under a row lock per `(user, server)`, store the new pair in the same transaction, `invalid_grant` → `NEEDS_ATTENTION`, deletion only on disconnect or after `CONNECTION_FAILURE_GRACE`.
+6. Disconnect: revoke if the server has a revocation endpoint, then delete.
+7. `/conectare` command: reply with the connect URL and the connection states.
+8. Remove connections of users who disappear from the directory sync.
 
-```yaml
-aah:
-  broker:
-    request-stream-prefix: aah.requests
-    reply-stream: aah.replies
-    shards: 4
-```
+**Acceptance criteria**
 
-### Message contract (`AgentRequest`, JSON, versioned)
+- WireMock MCP authorization server: discovery, registration, `resource` and scopes on both requests, PKCE, single-use state bound to the session user.
+- Two concurrent refreshes for the same user and server result in exactly one refresh call.
+- `invalid_grant` marks the connection and keeps it; repeated failures beyond the grace period delete it.
+- `invalid_client` triggers a new registration.
+- Manual check against the real KINA: connect, see "Conectat", disconnect.
+- Then repeat the manual check against the InvenTree **beta** instance.
 
-```json
-{
-  "schemaVersion": 1,
-  "requestId": "uuid",
-  "conversationId": "wa:<wa_id>",
-  "messageId": "<whatsapp message id>",
-  "user": { "sub": "...", "username": "...", "groups": ["..."] },
-  "mcpAccess": { "kina": "READ_WRITE", "inventree": "READ" },
-  "text": "...",
-  "receivedAt": "ISO-8601"
-}
-```
-
-`conversationId` is an opaque key for conversation history only. It is never an identity.
-
-### Implement
-
-1. **`RequestPublisher.publish(AgentRequest)`**: `XADD` to `aah.requests.{shard}` with `shard = Math.floorMod(waId.hashCode(), shards)`. Messages from the same user always land on the same shard, which keeps them in order.
-2. Replace the Task 2 placeholder `AuthenticatedMessageHandler` with one that:
-   - builds the `AgentRequest` from the binding, `McpAccessService.getProfile` and the message;
-   - publishes it;
-   - optionally marks the WhatsApp message as read, so the user sees it was received.
-3. Write **`CONTRACT.md`** in the repo with the request/reply schemas (reply below in Task 6), the shard rule and the consumer-group names. The Claude SDK service is implemented against this file.
-
-### Exposes to Task 5
-
-The populated streams `aah.requests.{0..shards-1}` and `CONTRACT.md`.
-
-### Acceptance criteria
-
-- Testcontainers Redis: a message from an `ACTIVE` user produces exactly one `AgentRequest` on the right shard, with the correct `mcpAccess`.
-- Users who are not `ACTIVE` never produce a request.
+**Exposes:** `McpConnection`, `McpTokenService`, the connect page.
 
 ---
 
-## Task 5: Claude SDK microservice: consume, enforce MCP access, run the agent
+## Task 5: Wire Spring to the runner
 
-**Goal:** the microservice processes each request with **only** the MCP tools the user is allowed to use.
+**Goal:** a known user's question is answered by the agent using that user's MCP connections, through the forwarder. See CONTEXT.md → *Flow 3*, *The forwarder*, *Flow 6*.
 
-This lives in the Claude SDK service's own repo/module and language. Follow `CONTRACT.md` from Task 4.
+1. `RunHandleRegistry`: random per-run handles mapped to `(user, request, server)`, removed when the run ends or times out.
+2. Complete the forwarder: method policy (deny by default, batches rejected), allowlist on `tools/call` and every `tools/list` page, `GET` → `405`, `DELETE` forwarded, user token from `McpTokenService`, `401` → refresh and retry once, `403` → tool error, refresh failure → tool error + `NEEDS_ATTENTION`, one audit line per tool call.
+3. `RunnerClient`: `POST /run` with the shared secret, `RUN_TIMEOUT` enforced by closing the connection.
+4. `HistoryService`: store text-only exchanges keyed by user UUID; send the last `HISTORY_MAX_EXCHANGES` within `HISTORY_TTL`; cleanup job; `/reset`.
+5. Replace the placeholder handler: build the run request (system prompt, history, message, connected servers with handles, limits), call the runner, store history, audit, deliver.
+6. Reply delivery: same user key check before sending, Markdown conversion, generic error on failure, reconnect hint when a server is `failed` or needs attention.
 
-### Configuration (in the Claude SDK service)
+**Acceptance criteria**
 
-```yaml
-mcp_servers:
-  kina:
-    # connection details (url / command) as already used in the harness
-    read_tools: [search_items, get_item, list_locations]   # explicit allowlist
-  inventree:
-    read_tools: [search_parts, get_part, get_stock]
-```
-
-The rule: users with `READ` get **only** the tools in `read_tools`. Users with `READ_WRITE` get all tools of that server. A new tool that is not listed is therefore available to writers only. The default is safe.
-
-### Implement
-
-1. Consume `aah.requests.{shard}` with one consumer group per shard and **one active consumer per shard**. Process sequentially within a shard.
-2. For each request:
-   1. Build the agent options per request. Do **not** reuse a session configured for another user.
-   2. Register only the MCP servers where `mcpAccess[server] != NONE`.
-   3. Build the allowed tool list. In the Agent SDK, MCP tool names have the form `mcp__<server>__<tool>`:
-      - `READ` → only the `read_tools` of that server;
-      - `READ_WRITE` → all tools of that server.
-
-      Pass the list as the allowed-tools option and explicitly disallow the other tools of those servers. Check the exact option names for the SDK version in use.
-   4. Load conversation history by `conversationId`.
-   5. Run the agent with `text`.
-3. Never trust the `mcpAccess` field for anything beyond tool selection. Never let the model's output change it.
-4. **Defense in depth** (recommended; ask the owner before implementing): the MCP servers themselves should also enforce read/write per user, e.g. by receiving `user.sub` or a scoped token. Restricting tools in the agent alone is the first line of defense, not the only one.
-
-### Exposes to Task 6
-
-The `AgentReply` messages on `aah.replies`.
-
-### Acceptance criteria
-
-- A test with a `READ` user: write tools are not offered to the agent and cannot be called.
-- A test with `NONE` for a server: that server is not registered at all.
-- Two users interleaved on the same shard don't share sessions or tools.
+- Forwarder tests: each disallowed method, a batch, a non-allowlisted call (server not contacted), `tools/list` filtering across pages, `401` refresh-and-retry, `403`, expired handle.
+- A handle stops working after its run ends.
+- A reply for a number that now maps to another user is dropped.
+- History: tool results never stored; old exchanges not sent; `/reset` clears.
+- Manual end-to-end: ask a parts question on WhatsApp and get an answer from KINA.
 
 ---
 
-## Task 6: Send the reply back to the user
+## Task 6: Limits and pressure
 
-**Goal:** close the loop. The agent's answer reaches the user on WhatsApp.
+**Goal:** the bot stays within its budget and degrades politely. See CONTEXT.md → *Flow 3, step 1*.
 
-### Reply contract (`AgentReply`, on stream `aah.replies`)
+1. `AGENT_ENABLED` off switch.
+2. `RateLimiter`: `USER_MESSAGES_PER_MINUTE`, `USER_MESSAGES_PER_DAY`, global `DAILY_BUDGET_USD` (from the costs the runner reports).
+3. `RunCoordinator`: one run in flight per user (later messages are appended to the next turn), global `MAX_CONCURRENT_RUNS` with `RUN_QUEUE_WAIT`, then the "busy" reply.
+4. No automatic retry of failed runs.
 
-```json
-{
-  "schemaVersion": 1,
-  "requestId": "uuid",
-  "conversationId": "wa:<wa_id>",
-  "text": "...",
-  "error": null
-}
-```
+**Acceptance criteria**
 
-### Implement
-
-1. **Claude SDK service:** after the agent finishes, publish an `AgentReply` with the same `requestId` and `conversationId`. `XACK` the request **only after** the reply is published. On failure, publish a reply with `error` set (a short internal code) and no stack traces.
-2. **Middleware:** `ReplyListener` with a `StreamMessageListenerContainer` and consumer group `aah-middleware`. For each reply it:
-   1. extracts `wa_id` from `conversationId`;
-   2. checks the binding is still `ACTIVE`. If the user logged out meanwhile, it drops the reply and acks;
-   3. sends `text` with `sendText`, which splits long messages. If `error` is set, it sends a generic message such as "A apărut o eroare, încearcă din nou". Internal details are never forwarded;
-   4. `XACK`s. If sending fails after retries, it leaves the message un-acked for reclaim and logs it.
-
-### Acceptance criteria
-
-- Testcontainers tests:
-  - a reply is sent and acked;
-  - an error reply produces the generic message;
-  - a reply for a logged-out user is dropped;
-  - a long reply is split.
-- Manual check, end to end: send a question on WhatsApp and get the agent's answer, using only the tools allowed for that user.
+- Tests for each limit, the off switch, the per-user queueing and the global cap.
 
 ---
 
-## Task 7: End-to-end hardening and documentation
+## Task 7: Hardening and documentation
 
-1. An end-to-end test (Testcontainers + WireMock for Meta and Authentik) covering: first message → link → callback → Da → question → reply.
-2. README section "WhatsApp channel" covering the setup steps from Tasks 1–3, all configuration properties and local development with a tunnel.
-3. Run the security checklist below and report the result.
-
-### Security checklist
-
-- [ ] Webhook signature verified on raw bytes, with a constant-time comparison.
-- [ ] OIDC `state` is random, single-use and short-lived. PKCE S256 is used. `nonce`, `aud`, `iss` and `exp` are checked.
-- [ ] A binding becomes active only after the in-chat **Da** confirmation.
-- [ ] Authentik is not on the per-message path.
-- [ ] MCP access is derived only from Authentik groups, defaults to deny and is enforced per request in the Claude SDK service.
-- [ ] No access, refresh or ID tokens in logs or chat. Refresh tokens are encrypted at rest. No secrets in committed config.
-- [ ] Only `/webhook` and `/oidc/callback` (plus existing health endpoints) are public.
-- [ ] The Claude SDK service has no WhatsApp credentials. Internal errors are never echoed to users.
+1. End-to-end test (Testcontainers + WireMock for Meta, Authentik and an MCP server, plus a fake runner): registered message → run → forwarder → reply; unknown sender → nothing at all.
+2. README: setup for Meta, Authentik (subject mode UUID, phone attribute, service account), MCP servers, deployment with Caddy (never routing `/mcp/**`), local development with a tunnel.
+3. Check that `AAH_architecture.drawio` still matches what was built, and re-export `AAH_architecture.png` from it.
+4. Go through the **security invariants** in CONTEXT.md one by one and report the result, with the test that covers each.
 
 ---
 
-## Out of scope
+## Out of scope for the MVP
 
-- Media messages (images, audio, documents).
-- Message templates and outbound messages outside the 24h window (except the best-effort revalidation notice).
-- Writing `wa_id` into Authentik user attributes.
-- Device authorization grant (an alternative login flow for Task 2).
-
-## Open questions: ask the owner, don't guess
-
-1. Group names for MCP access (Task 3): are the suggested `aah-<server>-read/write` names fine, or do groups already exist?
-2. Should users with no MCP access be able to use the bot at all (`require-any-access`)?
-3. Is `revalidate-every: 1h` acceptable as the maximum delay for revoking access, and `binding-ttl: 30d` as the login lifetime?
-4. Which tools of each MCP server count as read-only (`read_tools` in Task 5)?
-5. Should the MCP servers also enforce per-user permissions (Task 5, step 4)?
-6. Which Authentik subject mode does the provider use? It affects whether `sub` stays stable if a user is renamed.
+See CONTEXT.md → *Out of scope for the MVP* (wiki, media, templates, write tools, any WhatsApp login).

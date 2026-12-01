@@ -1,49 +1,51 @@
 # AAH – Alacrity Agent Harness
 
-AAH lets people in the organisation talk to a Claude agent over **WhatsApp**. The agent can use internal tools (MCP servers such as KINA and Inventree), but only with the rights each person has on those tools.
+AAH lets people in the organisation talk to a Claude agent over **WhatsApp**. The agent can read from internal tools (MCP servers: KINA and InvenTree for the MVP), always with the rights the person has on those tools.
 
-This README is a short summary. The full design, contracts and configuration reference live in [CONTEXT.md](CONTEXT.md).
+This README is a short summary. The full design is in [CONTEXT.md](CONTEXT.md) and the implementation plan in [TASK.md](TASK.md). The design follows the architecture review in issue #1.
 
 ![AAH architecture](./AAH_architecture.png)
 
-> The diagram predates the current design (it still shows a login from WhatsApp). Where they differ, [CONTEXT.md](CONTEXT.md) is correct.
+> Diagram source: [AAH_architecture.drawio](AAH_architecture.drawio) (open it in draw.io / diagrams.net). The PNG is an export of it.
 
 ## How it works
 
-1. **A message arrives.** WhatsApp (official Cloud API) calls the middleware's `/webhook`. The middleware checks Meta's signature, drops duplicates and answers `200` at once.
-2. **Who is it?** An Authentik administrator has stored the person's phone number on their Authentik account. The middleware looks the number up (cached for a few minutes). Unknown numbers get a short "not registered" reply at most once a day. Nobody ever logs in through WhatsApp.
-3. **Which tools?** Each person connects their MCP accounts once, on the web **connect page** (`/connect`, behind the Authentik login). AAH connects to each MCP server as an OAuth client, the same way claude.ai does, and stores the tokens encrypted.
-4. **The agent runs.** The middleware puts the message, the user and short-lived MCP tokens on a Redis stream. The Claude SDK service runs the agent and calls the MCP servers with that user's tokens.
-5. **The answer goes back.** The reply comes back on another Redis stream and the middleware sends it on WhatsApp.
+1. **A message arrives.** WhatsApp (official Cloud API) calls `/webhook`. The app checks Meta's signature.
+2. **Who is it?** An Authentik administrator has put the person's phone number on their account. The app syncs all users with a phone number every few minutes and looks the sender up in memory. **Unknown numbers get nothing at all**: no reply, no read receipt, no work.
+3. **Which tools?** Each person connects their MCP accounts once on the web **connect page** (`/connect`, behind the Authentik login). The app connects to each MCP server as an OAuth client, like claude.ai does, and keeps the tokens encrypted.
+4. **The agent runs.** The Spring app calls a small, stateless **runner** (TypeScript, Claude Agent SDK) over local HTTP. The runner reaches the MCP servers only through a **forwarder** inside the Spring app, which swaps a one-run handle for the user's real token and lets through only an allowlist of read-only tools.
+5. **The answer goes back** on WhatsApp. The app keeps a few hours of conversation history (text only) so follow-up questions work.
 
 ## Key rules
 
-- **Only the MCP servers decide access.** AAH knows nothing about groups or read/write rights. Each MCP server checks the user's Authentik groups itself.
 - **WhatsApp is never used to authenticate.** No login links, codes or tokens in chat.
-- **The Claude account** of each person is an Authentik attribute (`claude_account`), used only to record who made a request. The agent always runs on the organisation's API key.
-- **No secrets in logs or chat.** MCP tokens are encrypted at rest; only short-lived access tokens leave the middleware.
+- **Each MCP server decides what the user may do; AAH decides what the agent may do** (read-only tools, listed by name).
+- **The runner never holds a user token,** has no database and no WhatsApp credentials, and runs locked down: no shell, no file or web tools, no saved sessions, checked on every run.
+- **Limits:** one run per user at a time, a global cap on parallel runs, per-user and daily budgets, a timeout per run.
+- **No secrets in logs or chat.** The app refuses to start while any setting is missing or still `change-me`.
 
 ## Components
 
 | Component | Role |
 |---|---|
-| AAH middleware (this repo, Spring Boot) | WhatsApp webhook, phone number lookup, connect page, MCP tokens, publishing requests and delivering replies |
-| Authentik | Identity provider; holds phone numbers, Claude accounts and groups |
-| PostgreSQL | Encrypted per-user MCP connections |
-| Redis | Short-lived state and the message broker (Redis Streams) |
-| Claude SDK service | Runs the agent per request with the user's MCP tokens |
-| MCP servers (KINA, Inventree) | Internal tools; each decides access on its own |
+| AAH app (this repo, Spring Boot) | Webhook, directory sync, connect page, MCP tokens, forwarder, history, limits, delivery, audit |
+| Runner (`runner/`, TypeScript) | Runs one Claude agent run per call; stateless, internal only |
+| Authentik | Users, phone numbers, logins |
+| PostgreSQL | MCP connections (encrypted), OAuth clients, history, audit |
+| Redis | Webhook dedupe and OAuth state |
+| MCP servers (KINA, InvenTree) | Internal tools; each decides access on its own |
 
 ## Setup
 
-Configuration comes only from environment variables. Copy `.env.example` to `.env` and fill in every `change-me`. You need:
+Configuration comes only from environment variables: copy `.env.example` to `.env` and fill in every `change-me`. In short:
 
-- **Meta / WhatsApp:** a Business app with the WhatsApp product, a permanent System User token, the App Secret, and the webhook set to `https://<middleware>/webhook`. Use a tunnel (ngrok, cloudflared) for local development.
-- **Authentik:** an OIDC provider for the connect page, a read-only service account token for the phone lookup, and the `phone_number` / `claude_account` attributes on each user.
-- **Each MCP server:** AAH registered as an OAuth client, with redirect URI `https://<middleware>/connect/{server}/callback`.
+- **Meta / WhatsApp:** a Business app with the WhatsApp product, a permanent System User token, the App Secret, and the webhook `https://<host>/webhook`. Use a tunnel for local development.
+- **Authentik:** an OIDC provider for the connect page with subject mode "Based on the User's UUID", a read-only service account token for the directory sync, and the `phone_number` attribute (E.164) on each user.
+- **MCP servers:** nothing to configure by hand; the app discovers their endpoints and registers itself.
+- **Deployment:** Docker Compose behind Caddy. PostgreSQL, Redis and the runner are not published, and Caddy never routes `/mcp/**`.
 
-Step-by-step instructions and every variable are in [CONTEXT.md](CONTEXT.md#configuration-reference).
+Details and every variable: [CONTEXT.md](CONTEXT.md#configuration-reference).
 
 ## Status
 
-Work in progress. Open points to verify are listed at the end of [CONTEXT.md](CONTEXT.md#open-points-to-verify-not-design-decisions).
+Design accepted; implementation starts with [TASK.md](TASK.md) task 1 (scaffold fixes), then a spike of the runner against KINA.
